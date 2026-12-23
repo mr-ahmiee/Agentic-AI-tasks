@@ -1,7 +1,7 @@
-"""Lab 10 - your squad agents (squad_agents.py). Fill in the TODOs.
+"""Lab 10 - squad agents.
 
-Every agent is a separate object. It sees only obs (its own senses) and inbox (messages
-that reached it). It returns {"goto": [x, y], "shoot": enemy_id, "role": name, "send": [...]}.
+Every agent sees only obs (its own senses) and inbox (messages that reached it).
+It returns {"goto": [x, y], "shoot": enemy_id, "role": name, "send": [...]}.
 """
 import math
 
@@ -65,20 +65,26 @@ class CommsAgent(SoloAgent):
         self.known = {}                                  # enemy id -> sighting
 
     def remember(self, tick, obs, inbox):
-        # TODO Activity 3a: store what I see now in self.known[enemy id], with "tick": tick.
-        # TODO Activity 3b: for every message of type "sighting", keep the newer entry per enemy.
-        # TODO Activity 3c: forget entries older than MEMORY ticks.
-        pass
+        for enemy in obs["visible"]:
+            self.known[enemy["id"]] = dict(enemy, tick=tick)
+        for msg in inbox:
+            if msg["type"] == "sighting":
+                for enemy in msg["enemies"]:
+                    old = self.known.get(enemy["id"])
+                    if old is None or enemy["tick"] > old["tick"]:
+                        self.known[enemy["id"]] = enemy
+        self.known = {k: v for k, v in self.known.items() if tick - v["tick"] <= MEMORY}
 
     def report(self, tick, obs):
-        # TODO Activity 3d: return [] if I see nothing, else one "sighting" message:
-        #   [{"type": "sighting", "enemies": [dict(e, tick=tick) for e in obs["visible"]]}]
-        return []
+        if not obs["visible"]:
+            return []
+        return [{"type": "sighting", "enemies": [dict(e, tick=tick) for e in obs["visible"]]}]
 
     def focus(self):
-        # TODO Task 1: return ONE enemy from self.known that every agent would also choose
-        # (lowest hp, then id). Return None if nothing is known.
-        return None
+        # Same rule on every agent: lowest hp, then id, so the squad picks one enemy.
+        if not self.known:
+            return None
+        return min(self.known.values(), key=lambda e: (e["hp"], e["id"]))
 
     def shoot_choice(self, obs, target):
         seen = {e["id"] for e in obs["visible"]}
@@ -103,19 +109,29 @@ FIXED = {"a": "spotter", "b": "suppressor", "c": "flanker"}
 
 
 class RoleAgent(CommsAgent):
+    spotter_dist = 225
+    suppressor_dist = 150
+    flank_close = 260
+    role_of = FIXED
+
     def role(self, tick, obs, inbox):
-        return FIXED[self.me]
+        return self.role_of[self.me]
 
     def stand_off(self, obs, target, wanted):
-        """Given: a point at the wanted distance from the target, on my side of it."""
+        """A point at the wanted distance from the target, on my side of it."""
         dx, dy = obs["x"] - target["x"], obs["y"] - target["y"]
         d = math.hypot(dx, dy) or 1
         return (target["x"] + dx / d * wanted, target["y"] + dy / d * wanted)
 
     def flank_point(self, obs, target):
-        # TODO Task 2a: two points 140 px from the target, at angle target["face"] +1.9 and -1.9
-        # radians. Return the one nearer to me.
-        return pos(target)
+        # Two points 140 px off the enemy's facing, about 110 degrees left and right.
+        points = []
+        for turn in (1.9, -1.9):
+            points.append((
+                target["x"] + math.cos(target["face"] + turn) * 140,
+                target["y"] + math.sin(target["face"] + turn) * 140,
+            ))
+        return min(points, key=lambda p: distance(pos(obs), p))
 
     def step(self, tick, obs, inbox):
         self.remember(tick, obs, inbox)
@@ -126,22 +142,37 @@ class RoleAgent(CommsAgent):
         if target is None:
             return {"goto": self.patrol(obs, lane=False), "role": role, "send": send}
         seen = target["id"] in {e["id"] for e in obs["visible"]}
-        # TODO Task 2b: choose goal by role.
-        #   spotter    -> stand_off(..., 225)   (outside enemy sight, marks targets)
-        #   suppressor -> stand_off(..., 150)   (front line)
-        #   flanker    -> flank_point(...) if closer than 260 px to the target, else stand_off(..., 150)
-        goal = pos(target)
+        if role == "spotter":
+            goal = self.stand_off(obs, target, self.spotter_dist)
+        elif role == "suppressor":
+            goal = self.stand_off(obs, target, self.suppressor_dist)
+        elif distance(pos(obs), pos(target)) < self.flank_close:
+            goal = self.flank_point(obs, target)
+        else:
+            goal = self.stand_off(obs, target, self.suppressor_dist)
         if not seen:
             goal = pos(target)
         return {"goto": list(goal), "role": role, "shoot": self.shoot_choice(obs, target), "send": send}
 
 
+class CloserSpotter(RoleAgent):
+    """Task 2 experiment: spotter stands at 180 instead of 225."""
+    spotter_dist = 180
+
+
+class TwoSuppressors(RoleAgent):
+    """Task 2 experiment: agent c is a second suppressor, not a flanker."""
+    role_of = {"a": "spotter", "b": "suppressor", "c": "suppressor"}
+
+
 # ----------------------------------------------------------------- 4. roles by auction (contract net)
 class AuctionAgent(RoleAgent):
+    dead_after = SILENT
+
     def __init__(self, me, team, rng):
         super().__init__(me, team, rng)
         self.mates = {}                                  # teammate id -> last status heard
-        self.current = FIXED[me]
+        self.current = FIXED[self.me]
         self.roster = {"a", "b", "c"}
 
     def role(self, tick, obs, inbox):
@@ -151,15 +182,70 @@ class AuctionAgent(RoleAgent):
         mine = {"type": "status", "x": obs["x"], "y": obs["y"], "hp": obs["hp"]}
         self.extra_messages = [mine]
         alive = {self.me: mine}
-        alive.update({k: v for k, v in self.mates.items() if tick - v["tick"] <= SILENT})
-        if tick <= SILENT:                               # not everyone has reported yet
+        alive.update({k: v for k, v in self.mates.items() if tick - v["tick"] <= self.dead_after})
+        if tick <= self.dead_after:                      # not everyone has reported yet
             return self.current
-        # TODO Task 3a: if nobody from self.roster is missing, keep self.current.
-        # TODO Task 3b: otherwise set self.roster = set(alive) and hold an auction:
-        #   suppressor = healthiest; spotter = least healthy of the rest; others flank.
-        #   Break ties by id so that every agent computes the SAME result.
+        if set(alive) >= self.roster:                    # nobody from the roster is missing
+            return self.current
+        self.roster = set(alive)
+        free = sorted(alive)
+        award = {}
+        winner = max(free, key=lambda k: (alive[k]["hp"], k))
+        award[winner] = "suppressor"
+        free.remove(winner)
+        if free:
+            winner = min(free, key=lambda k: (alive[k]["hp"], k))
+            award[winner] = "spotter"
+            free.remove(winner)
+        for k in free:
+            award[k] = "flanker"
+        self.current = award[self.me]
         return self.current
 
 
-TEAMS = {"random": RandomAgent, "solo": SoloAgent, "comms": CommsAgent,
-         "roles": RoleAgent, "auction": AuctionAgent}
+class RobustAuction(AuctionAgent):
+    """Task 4: wait 12 silent ticks before calling a teammate dead, not 6."""
+    dead_after = 12
+
+
+# ----------------------------------------------------------------- 5. my own squad
+class MyAgent(AuctionAgent):
+    """Same auction, but a hurt agent backs off and we do not walk onto a stale sighting."""
+
+    def step(self, tick, obs, inbox):
+        self.remember(tick, obs, inbox)
+        send = self.report(tick, obs)
+        role = self.role(tick, obs, inbox)
+        send += getattr(self, "extra_messages", [])
+        target = self.focus()
+        if target is None:
+            return {"goto": self.patrol(obs, lane=False), "role": role, "send": send}
+        seen = target["id"] in {e["id"] for e in obs["visible"]}
+        hurt = obs["hp"] < 40
+        if hurt:
+            goal = self.stand_off(obs, target, 280)
+        elif role == "spotter":
+            goal = self.stand_off(obs, target, 240)
+        elif role == "suppressor":
+            goal = self.stand_off(obs, target, 150)
+        elif distance(pos(obs), pos(target)) < 260:
+            goal = self.flank_point(obs, target)
+        else:
+            goal = self.stand_off(obs, target, 150)
+        if not seen:
+            # Last known spot, but stop short so we do not run into the fog.
+            goal = self.stand_off(obs, target, 170)
+        return {"goto": list(goal), "role": role, "shoot": self.shoot_choice(obs, target), "send": send}
+
+
+TEAMS = {
+    "random": RandomAgent,
+    "solo": SoloAgent,
+    "comms": CommsAgent,
+    "roles": RoleAgent,
+    "auction": AuctionAgent,
+    "roles180": CloserSpotter,
+    "twosup": TwoSuppressors,
+    "robust": RobustAuction,
+    "mine": MyAgent,
+}
